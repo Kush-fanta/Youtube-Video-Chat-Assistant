@@ -1,5 +1,3 @@
-# robust_imports.py  -- paste at top of your app
-
 # standard libs
 import os
 import re
@@ -15,87 +13,15 @@ load_dotenv()
 # YouTube transcript
 from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled
 
-# LangGraph (unchanged)
+# LangGraph
 from langgraph.graph import StateGraph, START, END
 
-# LangChain imports with fallbacks for different package versions
-# ChatGoogleGenerativeAI: try common import locations used by LangChain + langchain-google-genai packages
-ChatGoogleGenerativeAI = None
-try:
-    # newer unified langchain may expose chat models here
-    from langchain.chat_models import ChatGoogleGenerativeAI
-    ChatGoogleGenerativeAI = ChatGoogleGenerativeAI
-except Exception:
-    try:
-        # historical / separate package name
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        ChatGoogleGenerativeAI = ChatGoogleGenerativeAI
-    except Exception:
-        try:
-            # alternate path some examples use
-            from langchain_google_genai.chat import ChatGoogleGenerativeAI
-            ChatGoogleGenerativeAI = ChatGoogleGenerativeAI
-        except Exception:
-            ChatGoogleGenerativeAI = None
-
-# RecursiveCharacterTextSplitter: try both langchain core and langchain-text-splitters package
-RecursiveCharacterTextSplitter = None
-try:
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-except Exception:
-    try:
-        from langchain.text_splitter import RecursiveCharacterTextSplitter
-    except Exception:
-        RecursiveCharacterTextSplitter = None
-
-# HuggingFaceEmbeddings - try langchain-community first
-HuggingFaceEmbeddings = None
-try:
-    from langchain_community.embeddings import HuggingFaceEmbeddings
-except Exception:
-    try:
-        from langchain.embeddings import HuggingFaceEmbeddings
-    except Exception:
-        HuggingFaceEmbeddings = None
-
-# FAISS - try langchain-community first
-FAISS = None
-try:
-    from langchain_community.vectorstores import FAISS
-except Exception:
-    try:
-        from langchain.vectorstores import FAISS
-    except Exception:
-        FAISS = None
-
-# PromptTemplate
-PromptTemplate = None
-try:
-    from langchain.prompts import PromptTemplate
-except Exception:
-    try:
-        from langchain_core.prompts import PromptTemplate
-    except Exception:
-        PromptTemplate = None
-
-# sanity checks (fail fast with clear message)
-missing = []
-if ChatGoogleGenerativeAI is None:
-    missing.append("ChatGoogleGenerativeAI (install: pip install langchain-google-genai)")
-if RecursiveCharacterTextSplitter is None:
-    missing.append("RecursiveCharacterTextSplitter (install: pip install langchain-text-splitters)")
-if HuggingFaceEmbeddings is None:
-    missing.append("HuggingFaceEmbeddings (install: pip install langchain-community)")
-if FAISS is None:
-    missing.append("FAISS (install: pip install faiss-cpu langchain-community)")
-if PromptTemplate is None:
-    missing.append("PromptTemplate (install: pip install langchain-core)")
-
-if missing:
-    st.error("❌ Missing required dependencies:")
-    for item in missing:
-        st.error(f"  • {item}")
-    st.stop()
+# LangChain 1.x integrations
+from langchain_core.prompts import PromptTemplate
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.vectorstores import FAISS
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 os.environ["HUGGINGFACEHUB_API_TOKEN"] = st.secrets["HUGGINGFACEHUB_API_TOKEN"]
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2" 
@@ -138,45 +64,15 @@ def fetch_youtube_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
             return {"transcript":""}
         
         try:
-            # Method 1: Using .fetch() with instance (recommended by official docs)
-            try:
-                st.write("DEBUG: Trying Method 1 - .fetch() with instance")
-                ytt_api = YouTubeTranscriptApi()
-                transcript_data = ytt_api.fetch(video_id)
-                st.write("DEBUG: Method 1 successful")
-            except Exception as e1:
-                st.write(f"DEBUG: Method 1 failed: {str(e1)}")
-                # Method 2: Using static .get_transcript()
-                try:
-                    st.write("DEBUG: Trying Method 2 - static .get_transcript()")
-                    transcript_data = YouTubeTranscriptApi.get_transcript(video_id)
-                    st.write("DEBUG: Method 2 successful")
-                except Exception as e2:
-                    st.write(f"DEBUG: Method 2 failed: {str(e2)}")
-                    # Method 3: Using list_transcripts() (newer API)
-                    st.write("DEBUG: Trying Method 3 - list_transcripts()")
-                    transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)
-                    transcript_obj = transcript_list.find_transcript(['en'])
-                    transcript_data = transcript_obj.fetch()
-                    st.write("DEBUG: Method 3 successful")
-            
-            # Build transcript string - handle both dict and object formats
+            # youtube-transcript-api 1.x: instance API, English transcript by default
+            ytt_api = YouTubeTranscriptApi()
+            transcript_data = ytt_api.fetch(video_id, languages=["en"])
+
+            # FetchedTranscript yields FetchedTranscriptSnippet objects with a .text attribute
             transcript = ""
-            for entry in transcript_data:
-                # Try dictionary access first
-                try:
-                    transcript += entry["text"] + " "
-                except (TypeError, KeyError):
-                    # If that fails, try object attribute access
-                    try:
-                        transcript += entry.text + " "
-                    except AttributeError:
-                        # If both fail, try to convert to dict
-                        if hasattr(entry, '__dict__'):
-                            transcript += entry.__dict__.get('text', '') + " "
-                        else:
-                            st.warning(f"Unknown entry format: {type(entry)}")
-            
+            for snippet in transcript_data:
+                transcript += snippet.text + " "
+
             st.write(f"DEBUG: Transcript fetched, length: {len(transcript)}")
             
             if len(transcript.strip()) == 0:
@@ -207,13 +103,6 @@ def spit_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
         transcript = graph["transcript"]
         st.write(f"DEBUG: Transcript length: {len(transcript)}")
         
-        # Check if RecursiveCharacterTextSplitter is callable
-        if RecursiveCharacterTextSplitter is None:
-            st.error("RecursiveCharacterTextSplitter is None!")
-            return {"chunks":[]}
-        
-        st.write(f"DEBUG: RecursiveCharacterTextSplitter type: {type(RecursiveCharacterTextSplitter)}")
-        
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=500,
             chunk_overlap=200
@@ -239,13 +128,6 @@ def create_embeddings(graph:YoutubeStateGraph)->YoutubeStateGraph:
             st.error("No chunks to create embeddings from. Cannot proceed.")
             raise ValueError("Empty chunks list - cannot create embeddings")
         
-        # Check if HuggingFaceEmbeddings is callable
-        if HuggingFaceEmbeddings is None:
-            st.error("HuggingFaceEmbeddings is None!")
-            raise ValueError("HuggingFaceEmbeddings is not available")
-        
-        st.write(f"DEBUG: HuggingFaceEmbeddings type: {type(HuggingFaceEmbeddings)}")
-        
         embeddings_model = HuggingFaceEmbeddings(
             model_name="sentence-transformers/all-MiniLM-L6-v2"
         )
@@ -253,12 +135,6 @@ def create_embeddings(graph:YoutubeStateGraph)->YoutubeStateGraph:
         
         VECTORSTORE_PATH = "faiss_index"
 
-        # Check if FAISS is callable
-        if FAISS is None:
-            st.error("FAISS is None!")
-            raise ValueError("FAISS is not available")
-        
-        st.write(f"DEBUG: FAISS type: {type(FAISS)}")
         st.write("DEBUG: Generating new embeddings...")
         
         vector_store = FAISS.from_texts(chunks, embeddings_model)
@@ -288,11 +164,6 @@ def augmentation(graph:YoutubeStateGraph)->YoutubeStateGraph:
     try:
         st.write("DEBUG: Entering augmentation")
         
-        # Check if ChatGoogleGenerativeAI is callable
-        if ChatGoogleGenerativeAI is None:
-            st.error("ChatGoogleGenerativeAI is None!")
-            raise ValueError("ChatGoogleGenerativeAI is not available")
-        
         llm = ChatGoogleGenerativeAI(
             model="gemini-2.5-flash",
             google_api_key=st.secrets["GOOGLE_API_KEY"],
@@ -311,10 +182,6 @@ def augmentation(graph:YoutubeStateGraph)->YoutubeStateGraph:
         {context}
         Question: {question}
         """
-        
-        if PromptTemplate is None:
-            st.error("PromptTemplate is None!")
-            raise ValueError("PromptTemplate is not available")
         
         prompt = PromptTemplate(
             input_variables=["context", "question"],
