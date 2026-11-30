@@ -54,6 +54,7 @@ def get_embeddings(api_key, model):
         api_key=api_key,
         base_url=OPENROUTER_BASE_URL,
         check_embedding_ctx_length=False,
+        model_kwargs={"encoding_format": "float"},  # plain float vectors; widest OpenRouter provider support
     )
 
 
