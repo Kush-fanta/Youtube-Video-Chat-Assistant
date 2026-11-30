@@ -1,7 +1,6 @@
 # standard libs
 import os
 import re
-import shutil
 import warnings
 warnings.filterwarnings("ignore")
 from typing import Dict, Any, List
@@ -19,13 +18,44 @@ from langgraph.graph import StateGraph, START, END
 # LangChain 1.x integrations
 from langchain_core.prompts import PromptTemplate
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
-os.environ["HUGGINGFACEHUB_API_TOKEN"] = st.secrets["HUGGINGFACEHUB_API_TOKEN"]
-os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2" 
-os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_LLM_MODEL = "baidu/ernie-5.5-flash-preview:free"
+DEFAULT_EMBED_MODEL = "nvidia/nemotron-3.5-embed-8b:free"
+
+
+def get_secret(name):
+    """Read a value from Streamlit secrets, falling back to environment variables (.env is loaded above)."""
+    try:
+        value = st.secrets.get(name)
+    except Exception:  # st.secrets raises when no secrets.toml exists
+        value = None
+    return value or os.getenv(name)
+
+
+LLM_MODEL = get_secret("OPENROUTER_MODEL") or DEFAULT_LLM_MODEL
+EMBED_MODEL = get_secret("OPENROUTER_EMBED_MODEL") or DEFAULT_EMBED_MODEL
+openrouter_api_key = get_secret("OPENROUTER_API_KEY")  # sidebar input below is the fallback
+
+
+@st.cache_resource
+def get_llm(api_key, model):
+    return ChatOpenAI(model=model, api_key=api_key, base_url=OPENROUTER_BASE_URL, temperature=0.2)
+
+
+@st.cache_resource
+def get_embeddings(api_key, model):
+    # check_embedding_ctx_length=False sends raw strings; otherwise tiktoken token IDs
+    # are sent, which non-OpenAI embedding models reject.
+    return OpenAIEmbeddings(
+        model=model,
+        api_key=api_key,
+        base_url=OPENROUTER_BASE_URL,
+        check_embedding_ctx_length=False,
+    )
+
 
 class YoutubeStateGraph(Dict):
     url:str
@@ -39,7 +69,6 @@ class YoutubeStateGraph(Dict):
 
 def fetch_youtube_video_id(graph:YoutubeStateGraph)->YoutubeStateGraph:
     try:
-        st.write("DEBUG: Entering fetch_youtube_video_id")
         video_id = ""
         url = graph["url"]
         for i in range(len(url)):
@@ -47,7 +76,6 @@ def fetch_youtube_video_id(graph:YoutubeStateGraph)->YoutubeStateGraph:
                 video_id = url[i+9:i+20]
             elif url[i:i+8]=="watch?v=":
                 video_id = url[i+8:i+19]
-        st.write(f"DEBUG: Video ID extracted: {video_id}")
         return {"video_id":video_id}
     except Exception as e:
         st.error(f"Error in fetch_youtube_video_id: {str(e)}")
@@ -55,9 +83,7 @@ def fetch_youtube_video_id(graph:YoutubeStateGraph)->YoutubeStateGraph:
 
 def fetch_youtube_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
     try:
-        st.write("DEBUG: Entering fetch_youtube_transcript")
         video_id = graph["video_id"]
-        st.write(f"DEBUG: Fetching transcript for video_id: {video_id}")
         
         if not video_id or video_id.strip() == "":
             st.error("Invalid video ID extracted from URL")
@@ -73,7 +99,6 @@ def fetch_youtube_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
             for snippet in transcript_data:
                 transcript += snippet.text + " "
 
-            st.write(f"DEBUG: Transcript fetched, length: {len(transcript)}")
             
             if len(transcript.strip()) == 0:
                 st.error("Transcript is empty after extraction")
@@ -95,20 +120,17 @@ def fetch_youtube_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
 
 def spit_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
     try:
-        st.write("DEBUG: Entering spit_transcript")
         if graph["transcript"]=="":
             st.warning("Empty transcript, skipping chunking")
             return {"chunks":[]}
         
         transcript = graph["transcript"]
-        st.write(f"DEBUG: Transcript length: {len(transcript)}")
         
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=500,
             chunk_overlap=200
         )
         chunks = splitter.split_text(transcript)
-        st.write(f"DEBUG: Created {len(chunks)} chunks")
         return {"chunks":chunks}
     except Exception as e:
         st.error(f"Error in spit_transcript: {str(e)}")
@@ -118,30 +140,16 @@ def spit_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
 
 def create_embeddings(graph:YoutubeStateGraph)->YoutubeStateGraph:
     try:
-        st.write("DEBUG: Entering create_embeddings")
         
         chunks = graph["chunks"]
-        st.write(f"DEBUG: Processing {len(chunks)} chunks")
         
         # Check if chunks is empty
         if not chunks or len(chunks) == 0:
             st.error("No chunks to create embeddings from. Cannot proceed.")
             raise ValueError("Empty chunks list - cannot create embeddings")
         
-        embeddings_model = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
-        )
-        st.write("DEBUG: Embeddings model created")
-        
-        VECTORSTORE_PATH = "faiss_index"
-
-        st.write("DEBUG: Generating new embeddings...")
-        
+        embeddings_model = get_embeddings(openrouter_api_key, EMBED_MODEL)
         vector_store = FAISS.from_texts(chunks, embeddings_model)
-        st.write("DEBUG: Vector store created")
-
-        vector_store.save_local(VECTORSTORE_PATH)
-        st.write("DEBUG: FAISS index saved locally")
 
         return {"vector_store": vector_store}
     except Exception as e:
@@ -152,9 +160,7 @@ def create_embeddings(graph:YoutubeStateGraph)->YoutubeStateGraph:
 
 def retriever(graph:YoutubeStateGraph)->YoutubeStateGraph:
     try:
-        st.write("DEBUG: Entering retriever")
         retriever = graph["vector_store"].as_retriever(search_type="similarity", search_kwargs={"k":4})
-        st.write("DEBUG: Retriever created")
         return {"retriever":retriever}
     except Exception as e:
         st.error(f"Error in retriever: {str(e)}")
@@ -162,17 +168,10 @@ def retriever(graph:YoutubeStateGraph)->YoutubeStateGraph:
 
 def augmentation(graph:YoutubeStateGraph)->YoutubeStateGraph:
     try:
-        st.write("DEBUG: Entering augmentation")
         
-        llm = ChatGoogleGenerativeAI(
-            model="gemini-2.5-flash",
-            google_api_key=st.secrets["GOOGLE_API_KEY"],
-            temperature=0.2
-        )
-        st.write("DEBUG: LLM created")
+        llm = get_llm(openrouter_api_key, LLM_MODEL)
         
         context = graph["retriever"].invoke(graph["user_query"])
-        st.write(f"DEBUG: Context retrieved, length: {len(context)}")
         
         template_string = """
         You are an AI assistant helping to answer user queries based on the context provided from a Youtube video transcript.
@@ -194,7 +193,6 @@ def augmentation(graph:YoutubeStateGraph)->YoutubeStateGraph:
         })
         
         response = response.content.strip()
-        st.write("DEBUG: Response generated")
         return {"llm_response":response}
     except Exception as e:
         st.error(f"Error in augmentation: {str(e)}")
@@ -202,23 +200,27 @@ def augmentation(graph:YoutubeStateGraph)->YoutubeStateGraph:
         st.error(traceback.format_exc())
         raise
 
-# Initialize workflow
-workflow = StateGraph(YoutubeStateGraph)
-workflow.add_node("fetch_youtube_video_id", fetch_youtube_video_id)
-workflow.add_node("fetch_youtube_transcript", fetch_youtube_transcript)
-workflow.add_node("spit_transcript", spit_transcript)
-workflow.add_node("create_embeddings", create_embeddings)
-workflow.add_node("retriever", retriever)
-workflow.add_node("augmentation", augmentation)
-workflow.add_edge(START, "fetch_youtube_video_id")
-workflow.add_edge("fetch_youtube_video_id", "fetch_youtube_transcript")
-workflow.add_edge("fetch_youtube_transcript", "spit_transcript")
-workflow.add_edge("spit_transcript", "create_embeddings")
-workflow.add_edge("create_embeddings", "retriever")
-workflow.add_edge("retriever", "augmentation")
-workflow.add_edge("augmentation", END)
+# Ingestion workflow: runs once per video ("Load Video"); the retriever is kept in session state
+ingest_workflow = StateGraph(YoutubeStateGraph)
+ingest_workflow.add_node("fetch_youtube_video_id", fetch_youtube_video_id)
+ingest_workflow.add_node("fetch_youtube_transcript", fetch_youtube_transcript)
+ingest_workflow.add_node("spit_transcript", spit_transcript)
+ingest_workflow.add_node("create_embeddings", create_embeddings)
+ingest_workflow.add_node("retriever", retriever)
+ingest_workflow.add_edge(START, "fetch_youtube_video_id")
+ingest_workflow.add_edge("fetch_youtube_video_id", "fetch_youtube_transcript")
+ingest_workflow.add_edge("fetch_youtube_transcript", "spit_transcript")
+ingest_workflow.add_edge("spit_transcript", "create_embeddings")
+ingest_workflow.add_edge("create_embeddings", "retriever")
+ingest_workflow.add_edge("retriever", END)
+ingest_app = ingest_workflow.compile()
 
-app = workflow.compile()
+# Answer workflow: runs per chat message (retrieve + answer only)
+answer_workflow = StateGraph(YoutubeStateGraph)
+answer_workflow.add_node("augmentation", augmentation)
+answer_workflow.add_edge(START, "augmentation")
+answer_workflow.add_edge("augmentation", END)
+answer_app = answer_workflow.compile()
 
 # Streamlit App
 st.set_page_config(page_title="YouTube RAG Chat", page_icon="🎥", layout="wide")
@@ -228,13 +230,20 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 if "current_url" not in st.session_state:
     st.session_state.current_url = None
-if "workflow_state" not in st.session_state:
-    st.session_state.workflow_state = None
+if "retriever" not in st.session_state:
+    st.session_state.retriever = None
 
 # Sidebar for YouTube URL input
 with st.sidebar:
     st.title("🎥 YouTube Video")
     st.markdown("---")
+
+    if not openrouter_api_key:
+        openrouter_api_key = st.text_input(
+            "OpenRouter API Key",
+            type="password",
+            help="Or set OPENROUTER_API_KEY in Streamlit secrets / the environment",
+        )
     
     youtube_url = st.text_input(
         "Enter YouTube URL:",
@@ -243,33 +252,19 @@ with st.sidebar:
     )
     
     if st.button("Load Video", type="primary", use_container_width=True):
-        if youtube_url:
+        if not openrouter_api_key:
+            st.warning("Please enter your OpenRouter API key")
+        elif youtube_url:
             # Check if URL is different from current
             if youtube_url != st.session_state.current_url:
                 with st.spinner("Loading video transcript and creating embeddings..."):
                     try:
-                        st.write("DEBUG: Starting video load process")
-                        
-                        # Delete old FAISS index if it exists
-                        VECTORSTORE_PATH = "faiss_index"
-                        if os.path.exists(VECTORSTORE_PATH):
-                            shutil.rmtree(VECTORSTORE_PATH)
-                            st.info("🗑️ Deleted previous embeddings")
-                        
-                        # Process the video
-                        inputs = {
-                            "url": youtube_url,
-                            "user_query": ""  # Placeholder, will be updated per query
-                        }
-                        
-                        st.write("DEBUG: Invoking workflow")
-                        # Run workflow up to retriever setup
-                        partial_state = app.invoke(inputs)
-                        
-                        st.write("DEBUG: Workflow completed")
+                        # Fetch transcript, chunk, embed and build the retriever (once per video)
+                        ingest_state = ingest_app.invoke({"url": youtube_url})
+
                         # Store in session
                         st.session_state.current_url = youtube_url
-                        st.session_state.workflow_state = partial_state
+                        st.session_state.retriever = ingest_state["retriever"]
                         st.session_state.messages = []  # Clear chat history
                         
                         st.success("✅ Video loaded successfully!")
@@ -306,6 +301,8 @@ for message in st.session_state.messages:
 if prompt := st.chat_input("Ask a question about the video..."):
     if not st.session_state.current_url:
         st.warning("⚠️ Please load a YouTube video first using the sidebar!")
+    elif not openrouter_api_key:
+        st.warning("⚠️ Please enter your OpenRouter API key in the sidebar!")
     else:
         # Add user message to chat
         st.session_state.messages.append({"role": "user", "content": prompt})
@@ -316,14 +313,11 @@ if prompt := st.chat_input("Ask a question about the video..."):
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
                 try:
-                    # Update query in workflow state
-                    inputs = {
-                        "url": st.session_state.current_url,
+                    # Retrieve from the already-built index and answer
+                    final_state = answer_app.invoke({
+                        "retriever": st.session_state.retriever,
                         "user_query": prompt
-                    }
-                    
-                    # Run full workflow
-                    final_state = app.invoke(inputs)
+                    })
                     response = final_state["llm_response"]
                     
                     st.markdown(response)

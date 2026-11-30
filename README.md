@@ -4,7 +4,7 @@ A Retrieval-Augmented Generation (RAG) application that allows users to chat wit
 
 ## Overview
 
-This application uses LangChain, LangGraph, and Google's Gemini AI to create an intelligent chat interface for YouTube videos. It processes video transcripts, creates vector embeddings for efficient retrieval, and generates contextual responses to user queries.
+This application uses LangChain, LangGraph, and models served through [OpenRouter](https://openrouter.ai) (Baidu ERNIE 5.5 Flash for chat, NVIDIA Nemotron for embeddings) to create an intelligent chat interface for YouTube videos. It processes video transcripts, creates vector embeddings for efficient retrieval, and generates contextual responses to user queries.
 
 ## Features
 
@@ -13,43 +13,48 @@ This application uses LangChain, LangGraph, and Google's Gemini AI to create an 
 - **RAG Pipeline**: Implements Retrieval-Augmented Generation for accurate responses
 - **Chat Interface**: ChatGPT-like conversational interface built with Streamlit
 - **Session Management**: Maintains conversation history and video context
-- **Dynamic Video Loading**: Load new videos and automatically create fresh embeddings
+- **Dynamic Video Loading**: Load new videos and automatically create fresh embeddings (each video is embedded once; chat messages only run retrieval + answer)
 - **Context-Aware Responses**: Answers based strictly on video content
 
 ## Technology Stack
 
 - **Frontend**: Streamlit
-- **LLM**: Google Gemini 2.5 Flash
-- **Embeddings**: HuggingFace Sentence Transformers (all-MiniLM-L6-v2)
+- **Model gateway**: OpenRouter (via `langchain-openai`)
+- **LLM**: Baidu ERNIE 5.5 Flash (`baidu/ernie-5.5-flash-preview:free`)
+- **Embeddings**: NVIDIA Nemotron 3.5 Embed 8B (`nvidia/nemotron-3.5-embed-8b:free`)
 - **Vector Store**: FAISS
 - **Workflow**: LangGraph
 - **Framework**: LangChain
 
 ## Architecture
 
-The application follows a graph-based workflow with the following nodes:
+The application uses two LangGraph workflows.
+
+**Ingestion** (runs once, when you click "Load Video"; the retriever is kept in the Streamlit session):
 
 1. **fetch_youtube_video_id**: Extracts video ID from YouTube URL
 2. **fetch_youtube_transcript**: Retrieves video transcript using YouTube Transcript API
 3. **split_transcript**: Splits transcript into chunks (500 characters with 200 overlap)
-4. **create_embeddings**: Generates vector embeddings using HuggingFace model
+4. **create_embeddings**: Generates vector embeddings with the Nemotron embedding model (OpenRouter) into an in-memory FAISS index
 5. **retriever**: Sets up similarity search retriever (k=4)
-6. **augmentation**: Generates AI responses using retrieved context
+
+**Answering** (runs for every chat message):
+
+6. **augmentation**: Retrieves the relevant chunks and generates the answer with ERNIE 5.5 Flash (OpenRouter)
 
 ## Installation
 
 ### Prerequisites
 
-- Python 3.8 or higher
-- Google API Key (for Gemini)
-- HuggingFace API Token
+- Python 3.11 or higher
+- OpenRouter API key ([openrouter.ai/keys](https://openrouter.ai/keys)); the default models are free
 
 ### Setup
 
 1. Clone the repository:
 ```bash
 git clone https://github.com/Kush-fanta/Youtube-Video-Chat-Assistant
-cd youtube-video-chat-assistant
+cd Youtube-Video-Chat-Assistant
 ```
 
 2. Install dependencies:
@@ -57,27 +62,21 @@ cd youtube-video-chat-assistant
 pip install -r requirements.txt
 ```
 
-3. Create a `.env` file and add your API keys there:
-```bash
-HUGGINGFACEHUB_API_TOKEN = "your_huggingface_token"
-GOOGLE_API_KEY = "your_google_api_key"
-```
+3. Add your OpenRouter API key (see [Secrets](#secrets)).
 
-## Requirements.txt
+## Secrets
 
-```
-streamlit
-langchain-core
-langchain-community
-langchain-text-splitters
-langchain-google-genai
-langchain-huggingface
-youtube-transcript-api
-faiss-cpu
-sentence-transformers
-langgraph
-python-dotenv
-```
+The app reads these keys:
+
+| Key | Used for |
+| --- | --- |
+| `OPENROUTER_API_KEY` | LLM and embeddings |
+| `OPENROUTER_MODEL` *(optional)* | Override the chat model (default `baidu/ernie-5.5-flash-preview:free`) |
+| `OPENROUTER_EMBED_MODEL` *(optional)* | Override the embedding model (default `nvidia/nemotron-3.5-embed-8b:free`) |
+
+- **Locally:** copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill in your key (git-ignored). Alternatively copy `.env.example` to `.env` (also git-ignored); the app loads it with `python-dotenv`.
+- **Streamlit Community Cloud:** paste the same `KEY = "value"` lines into *App settings → Secrets*.
+- If no key is configured, the app asks for it in the sidebar.
 
 ## Usage
 
@@ -92,7 +91,7 @@ streamlit run app.py
 1. **Load a Video**:
    - Paste a YouTube URL in the sidebar
    - Click "Load Video" button
-   - Wait for transcript extraction and embedding generation
+   - Wait for transcript extraction and embedding generation (done once per video)
 
 2. **Ask Questions**:
    - Type your question in the chat input
@@ -101,8 +100,7 @@ streamlit run app.py
 
 3. **Load New Video**:
    - Paste a different YouTube URL
-   - Previous embeddings are automatically deleted
-   - New embeddings are created for the new video
+   - New embeddings are created for the new video and replace the previous ones in your session
 
 4. **Clear History**:
    - Use "Clear Chat History" button to reset conversation
@@ -115,29 +113,26 @@ streamlit run app.py
 youtube-video-chat-assistant/
 ├── app.py                     # Main application file
 ├── requirements.txt           # Python dependencies
-├── .env                       # API keys (local only, not committed)
+├── .streamlit/secrets.toml.example  # Template for .streamlit/secrets.toml (not committed)
+├── .env.example               # Template for .env (not committed)
 ├── .gitignore                 # Git ignore file
-├── README.md                  # Project documentation
-└── faiss_index/               # Vector store (created at runtime)
+└── README.md                  # Project documentation
 ```
 
 ## Configuration
 
 ### Model Configuration
 
-- **LLM Model**: Gemini 2.5 Flash
+- **LLM Model**: `baidu/ernie-5.5-flash-preview:free` via OpenRouter
 - **Temperature**: 0.2 (for consistent responses)
-- **Embedding Model**: sentence-transformers/all-MiniLM-L6-v2
+- **Embedding Model**: `nvidia/nemotron-3.5-embed-8b:free` via OpenRouter
 - **Chunk Size**: 500 characters
 - **Chunk Overlap**: 200 characters
 - **Retrieval**: Top 4 similar chunks
 
 ### Environment Variables
 
-The application requires the following secrets:
-
-- `HUGGINGFACEHUB_API_TOKEN`: HuggingFace API token for embeddings
-- `GOOGLE_API_KEY`: Google API key for Gemini AI
+See [Secrets](#secrets): only `OPENROUTER_API_KEY` is required.
 
 ## How It Works
 
@@ -150,17 +145,17 @@ The application requires the following secrets:
 
 ### Embedding Generation
 
-1. Uses HuggingFace Sentence Transformers
+1. Uses the Nemotron embedding model through OpenRouter
 2. Creates vector embeddings for each chunk
-3. Stores embeddings in FAISS vector store
-4. Saves to disk for persistence
+3. Stores embeddings in an in-memory FAISS vector store
+4. Keeps the retriever in the Streamlit session, so follow-up questions don't re-embed the transcript
 
 ### Query Processing
 
 1. User asks a question
 2. Question is converted to embedding
 3. Retrieves 4 most similar transcript chunks
-4. Sends chunks and question to Gemini AI
+4. Sends chunks and question to ERNIE 5.5 Flash (OpenRouter)
 5. AI generates response based only on provided context
 6. Response displayed in chat interface
 
@@ -170,7 +165,7 @@ The application requires the following secrets:
 - Requires active internet connection
 - Limited by YouTube Transcript API availability
 - Responses based solely on transcript content (no visual information)
-- FAISS index stored locally (recreated on new deployment)
+- FAISS index lives in memory for the browser session (recreated when the session ends)
 
 ## Error Handling
 
@@ -182,7 +177,7 @@ The application includes error handling for:
 
 ## Security
 
-- API keys stored in Streamlit secrets
+- API keys stored in Streamlit secrets (or environment / `.env`)
 - No API keys in source code
 - `.gitignore` prevents secret files from being committed
 - Environment variables properly sanitized
@@ -192,4 +187,4 @@ The application includes error handling for:
 - Initial video load may take 30-60 seconds
 - Embedding generation depends on transcript length
 - FAISS provides fast similarity search
-- Subsequent queries on same video are faster
+- Subsequent queries on the same video reuse the stored index (only retrieval + one LLM call)
