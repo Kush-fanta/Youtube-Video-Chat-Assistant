@@ -43,6 +43,28 @@ def get_secret(name):
     return value or os.getenv(name)
 
 
+def describe_api_error(exc: Exception) -> str | None:
+    """Plain-language message for common OpenRouter/API failures, or None if it's something else.
+
+    Also checks the exception's direct cause/context, in case the API error was wrapped (e.g. by LangGraph).
+    """
+    for err in (exc, exc.__cause__, exc.__context__):
+        if err is None:
+            continue
+        status = getattr(err, "status_code", None) or getattr(getattr(err, "response", None), "status_code", None)
+        name = type(err).__name__
+        if status == 429 or "RateLimit" in name:
+            return ("The AI service is busy right now: the shared free quota has been used up. "
+                    "Please try again in a few minutes, or paste your own OpenRouter API key in the sidebar.")
+        if status in (401, 403) or "Authentication" in name or "PermissionDenied" in name:
+            return "The OpenRouter API key was rejected. Check the key in the sidebar or the app's secrets."
+        if status == 402 or "InsufficientCredits" in name:
+            return "The OpenRouter account is out of credits for this model. Try again later or use your own key."
+        if status in (502, 503) or "APIConnection" in name or "APITimeout" in name or "InternalServer" in name:
+            return "The AI service didn't respond. Please try again in a moment."
+    return None
+
+
 def extract_video_id(url):
     """Return the 11-character video ID from any common YouTube link (or a bare ID), else ""."""
     url = (url or "").strip()
@@ -154,9 +176,12 @@ def spit_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
         chunks = splitter.split_text(transcript)
         return {"chunks":chunks}
     except Exception as e:
-        st.error(f"Error in spit_transcript: {str(e)}")
-        import traceback
-        st.error(traceback.format_exc())
+        # API errors (rate limit, bad key, ...) are shown as a friendly warning by the caller
+        if describe_api_error(e) is None:
+            st.error(f"Error in spit_transcript: {str(e)}")
+            import traceback
+            with st.expander("Technical details"):
+                st.code(traceback.format_exc())
         raise
 
 def create_embeddings(graph:YoutubeStateGraph)->YoutubeStateGraph:
@@ -174,9 +199,12 @@ def create_embeddings(graph:YoutubeStateGraph)->YoutubeStateGraph:
 
         return {"vector_store": vector_store}
     except Exception as e:
-        st.error(f"Error in create_embeddings: {str(e)}")
-        import traceback
-        st.error(traceback.format_exc())
+        # API errors (rate limit, bad key, ...) are shown as a friendly warning by the caller
+        if describe_api_error(e) is None:
+            st.error(f"Error in create_embeddings: {str(e)}")
+            import traceback
+            with st.expander("Technical details"):
+                st.code(traceback.format_exc())
         raise
 
 def retriever(graph:YoutubeStateGraph)->YoutubeStateGraph:
@@ -216,9 +244,12 @@ def augmentation(graph:YoutubeStateGraph)->YoutubeStateGraph:
         response = response.content.strip()
         return {"llm_response":response}
     except Exception as e:
-        st.error(f"Error in augmentation: {str(e)}")
-        import traceback
-        st.error(traceback.format_exc())
+        # API errors (rate limit, bad key, ...) are shown as a friendly warning by the caller
+        if describe_api_error(e) is None:
+            st.error(f"Error in augmentation: {str(e)}")
+            import traceback
+            with st.expander("Technical details"):
+                st.code(traceback.format_exc())
         raise
 
 # Ingestion workflow: runs once per video ("Load Video"); the retriever is kept in session state
@@ -300,10 +331,14 @@ with st.sidebar:
                     except ValueError as e:
                         st.error(str(e))
                     except Exception as e:
-                        st.error(f"Error loading video: {str(e)}")
-                        import traceback
-                        with st.expander("Technical details"):
-                            st.code(traceback.format_exc())
+                        api_msg = describe_api_error(e)
+                        if api_msg:
+                            st.warning(api_msg)
+                        else:
+                            st.error(f"Error loading video: {str(e)}")
+                            import traceback
+                            with st.expander("Technical details"):
+                                st.code(traceback.format_exc())
             else:
                 st.info("This video is already loaded!")
         else:
@@ -354,9 +389,14 @@ if prompt := st.chat_input("Ask a question about the video..."):
                     st.session_state.messages.append({"role": "assistant", "content": response})
                     
                 except Exception as e:
-                    error_msg = f"Error generating response: {str(e)}"
-                    st.error(error_msg)
-                    st.session_state.messages.append({"role": "assistant", "content": error_msg})
+                    api_msg = describe_api_error(e)
+                    if api_msg:
+                        # Temporary problem: show it, but don't keep it in the chat history
+                        st.warning(api_msg)
+                    else:
+                        error_msg = f"Error generating response: {str(e)}"
+                        st.error(error_msg)
+                        st.session_state.messages.append({"role": "assistant", "content": error_msg})
 
 # Show initial message if no video loaded
 if not st.session_state.current_url:
