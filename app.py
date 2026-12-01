@@ -4,13 +4,21 @@ import re
 import warnings
 warnings.filterwarnings("ignore")
 from typing import Dict, Any, List
+from urllib.parse import urlparse, parse_qs
 # Streamlit & dotenv
 import streamlit as st
 from dotenv import load_dotenv
 load_dotenv()
 
 # YouTube transcript
-from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled
+from youtube_transcript_api import (
+    YouTubeTranscriptApi,
+    TranscriptsDisabled,
+    NoTranscriptFound,
+    VideoUnavailable,
+    RequestBlocked,
+    CouldNotRetrieveTranscript,
+)
 
 # LangGraph
 from langgraph.graph import StateGraph, START, END
@@ -33,6 +41,37 @@ def get_secret(name):
     except Exception:  # st.secrets raises when no secrets.toml exists
         value = None
     return value or os.getenv(name)
+
+
+def extract_video_id(url):
+    """Return the 11-character video ID from any common YouTube link (or a bare ID), else ""."""
+    url = (url or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", url):
+        return url
+    parsed = urlparse(url if "://" in url else "https://" + url)
+    host = parsed.netloc.lower().split(":")[0]
+    for prefix in ("www.", "m.", "music."):
+        host = host.removeprefix(prefix)
+    video_id = ""
+    if host == "youtu.be":
+        video_id = parsed.path.strip("/").split("/")[0]
+    elif host in ("youtube.com", "youtube-nocookie.com"):
+        video_id = (parse_qs(parsed.query).get("v") or [""])[0]
+        if not video_id:  # /shorts/<id>, /live/<id>, /embed/<id>, /v/<id>
+            parts = parsed.path.strip("/").split("/")
+            if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v"):
+                video_id = parts[1]
+    return video_id if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) else ""
+
+
+def pick_transcript(transcript_list):
+    """Prefer English captions; otherwise use whatever language exists (manual captions before auto-generated)."""
+    try:
+        return transcript_list.find_transcript(["en", "en-US", "en-GB", "en-IN"])
+    except NoTranscriptFound:
+        for transcript in transcript_list:
+            return transcript
+        raise
 
 
 LLM_MODEL = get_secret("OPENROUTER_MODEL") or DEFAULT_LLM_MODEL
@@ -69,55 +108,36 @@ class YoutubeStateGraph(Dict):
     llm_response:str
 
 def fetch_youtube_video_id(graph:YoutubeStateGraph)->YoutubeStateGraph:
-    try:
-        video_id = ""
-        url = graph["url"]
-        for i in range(len(url)):
-            if url[i:i+9]=="youtu.be/":
-                video_id = url[i+9:i+20]
-            elif url[i:i+8]=="watch?v=":
-                video_id = url[i+8:i+19]
-        return {"video_id":video_id}
-    except Exception as e:
-        st.error(f"Error in fetch_youtube_video_id: {str(e)}")
-        raise
+    video_id = extract_video_id(graph["url"])
+    if not video_id:
+        raise ValueError(
+            "Couldn't find a YouTube video in that link. Paste a video URL such as "
+            "https://www.youtube.com/watch?v=..., https://youtu.be/... or a Shorts link."
+        )
+    return {"video_id":video_id}
 
 def fetch_youtube_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
+    video_id = graph["video_id"]
     try:
-        video_id = graph["video_id"]
-        
-        if not video_id or video_id.strip() == "":
-            st.error("Invalid video ID extracted from URL")
-            return {"transcript":""}
-        
-        try:
-            # youtube-transcript-api 1.x: instance API, English transcript by default
-            ytt_api = YouTubeTranscriptApi()
-            transcript_data = ytt_api.fetch(video_id, languages=["en"])
+        # youtube-transcript-api 1.x: list the available captions, prefer English, else any language
+        transcript_list = YouTubeTranscriptApi().list(video_id)
+        transcript_data = pick_transcript(transcript_list).fetch()
+    except TranscriptsDisabled:
+        raise ValueError("Captions are turned off for this video, so it can't be loaded. Try another video.")
+    except NoTranscriptFound:
+        raise ValueError("This video has no captions in any language, so it can't be loaded. Try another video.")
+    except VideoUnavailable:
+        raise ValueError("This video is unavailable (private, deleted or region-locked).")
+    except RequestBlocked:
+        raise ValueError("YouTube is temporarily blocking transcript requests from this server. Please try again later.")
+    except CouldNotRetrieveTranscript as e:
+        raise ValueError(f"Couldn't fetch this video's captions: {type(e).__name__}.")
 
-            # FetchedTranscript yields FetchedTranscriptSnippet objects with a .text attribute
-            transcript = ""
-            for snippet in transcript_data:
-                transcript += snippet.text + " "
-
-            
-            if len(transcript.strip()) == 0:
-                st.error("Transcript is empty after extraction")
-                return {"transcript":""}
-            
-            return {"transcript":transcript}
-            
-        except TranscriptsDisabled:
-            st.error("No captions available for this video.")
-            return {"transcript":""}
-        except Exception as e:
-            st.error(f"Error fetching transcript: {str(e)}")
-            import traceback
-            st.error(traceback.format_exc())
-            return {"transcript":""}
-    except Exception as e:
-        st.error(f"Error in fetch_youtube_transcript: {str(e)}")
-        raise
+    # FetchedTranscript yields FetchedTranscriptSnippet objects with a .text attribute
+    transcript = " ".join(snippet.text for snippet in transcript_data).strip()
+    if not transcript:
+        raise ValueError("This video's captions are empty, so there is nothing to chat about.")
+    return {"transcript":transcript}
 
 def spit_transcript(graph:YoutubeStateGraph)->YoutubeStateGraph:
     try:
@@ -277,11 +297,13 @@ with st.sidebar:
                         
                         st.success("✅ Video loaded successfully!")
                         st.rerun()
+                    except ValueError as e:
+                        st.error(str(e))
                     except Exception as e:
                         st.error(f"Error loading video: {str(e)}")
                         import traceback
-                        st.error("Full traceback:")
-                        st.code(traceback.format_exc())
+                        with st.expander("Technical details"):
+                            st.code(traceback.format_exc())
             else:
                 st.info("This video is already loaded!")
         else:
