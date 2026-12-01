@@ -239,12 +239,19 @@ with st.sidebar:
     st.title("🎥 YouTube Video")
     st.markdown("---")
 
-    if not openrouter_api_key:
-        openrouter_api_key = st.text_input(
-            "OpenRouter API Key",
-            type="password",
-            help="Or set OPENROUTER_API_KEY in Streamlit secrets / the environment",
-        )
+    # The app's own key (secrets / env) is the default; a key typed here overrides it.
+    default_api_key = openrouter_api_key
+    user_api_key = st.text_input(
+        "OpenRouter API Key (optional)" if default_api_key else "OpenRouter API Key",
+        type="password",
+        help="Optional: use your own key. Leave empty to use the app's built-in key." if default_api_key
+        else "Or set OPENROUTER_API_KEY in Streamlit secrets / the environment",
+    ).strip()
+    openrouter_api_key = user_api_key or default_api_key
+    if user_api_key:
+        st.caption("Using your OpenRouter API key.")
+    elif default_api_key:
+        st.caption("Using the app's built-in OpenRouter key.")
     
     youtube_url = st.text_input(
         "Enter YouTube URL:",
